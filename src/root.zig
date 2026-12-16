@@ -73,6 +73,31 @@ pub const InitResult = struct {
     batch_json: []u8,
 };
 
+pub const HandoffEnvelope = struct {
+    version: u32 = 1,
+    bundle_url: []u8,
+    snapshot: []u8,
+    bridge_url: []u8,
+    mode: []u8,
+
+    pub fn deinit(self: *HandoffEnvelope, allocator: std.mem.Allocator) void {
+        allocator.free(self.bundle_url);
+        allocator.free(self.snapshot);
+        allocator.free(self.bridge_url);
+        allocator.free(self.mode);
+    }
+
+    pub fn toJson(self: *const HandoffEnvelope, allocator: std.mem.Allocator) ![]u8 {
+        return std.json.Stringify.valueAlloc(allocator, .{
+            .version = self.version,
+            .bundle_url = self.bundle_url,
+            .snapshot = self.snapshot,
+            .bridge_url = self.bridge_url,
+            .mode = self.mode,
+        }, .{});
+    }
+};
+
 pub const Vm = struct {
     handle: ?*YuaiVmHandle,
 
@@ -107,6 +132,28 @@ pub const Vm = struct {
         const h = yuai_vm_restore(bundle.ptr, bundle.len, snap_bytes.ptr, snap_bytes.len) orelse
             return error.RestoreFailed;
         return .{ .handle = h };
+    }
+
+    pub fn restoreFromHandoff(allocator: std.mem.Allocator, bundle: []const u8, snapshot_b64: []const u8) !Vm {
+        const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(snapshot_b64);
+        const decoded = try allocator.alloc(u8, decoded_len);
+        defer allocator.free(decoded);
+        try std.base64.standard.Decoder.decode(decoded, snapshot_b64);
+
+        if (decoded.len > 32) {
+            if (restore(bundle, decoded[32..])) |vm| {
+                return vm;
+            } else |_| {}
+        }
+        return restore(bundle, decoded);
+    }
+
+    pub fn restoreFromHandoffJson(allocator: std.mem.Allocator, bundle: []const u8, envelope_json: []const u8) !Vm {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, envelope_json, .{});
+        defer parsed.deinit();
+        const snap_val = parsed.value.object.get("snapshot") orelse return error.InvalidHandoff;
+        if (snap_val != .string) return error.InvalidHandoff;
+        return restoreFromHandoff(allocator, bundle, snap_val.string);
     }
 
     pub fn deinit(self: *Vm) void {
@@ -147,6 +194,53 @@ pub const Vm = struct {
         const ptr = yuai_vm_snapshot(h, &out_len) orelse return error.SnapshotFailed;
         defer yuai_bytes_free(ptr, out_len);
         return allocator.dupe(u8, ptr[0..out_len]);
+    }
+
+    pub fn handoff(
+        self: *const Vm,
+        allocator: std.mem.Allocator,
+        secret: []const u8,
+        bundle_url: []const u8,
+        bridge_url: []const u8,
+        mode: []const u8,
+    ) !HandoffEnvelope {
+        const snap = try self.snapshot(allocator);
+        defer allocator.free(snap);
+        const signed = try signSnapshot(allocator, snap, secret);
+        defer allocator.free(signed);
+
+        const b64_len = std.base64.standard.Encoder.calcSize(signed.len);
+        const b64 = try allocator.alloc(u8, b64_len);
+        errdefer allocator.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, signed);
+
+        const effective_mode = if (mode.len == 0) "hydrate" else mode;
+        const bundle_copy = try allocator.dupe(u8, bundle_url);
+        errdefer allocator.free(bundle_copy);
+        const bridge_copy = try allocator.dupe(u8, bridge_url);
+        errdefer allocator.free(bridge_copy);
+        const mode_copy = try allocator.dupe(u8, effective_mode);
+
+        return .{
+            .version = 1,
+            .bundle_url = bundle_copy,
+            .snapshot = b64,
+            .bridge_url = bridge_copy,
+            .mode = mode_copy,
+        };
+    }
+
+    pub fn handoffJson(
+        self: *const Vm,
+        allocator: std.mem.Allocator,
+        secret: []const u8,
+        bundle_url: []const u8,
+        bridge_url: []const u8,
+        mode: []const u8,
+    ) ![]u8 {
+        var env = try self.handoff(allocator, secret, bundle_url, bridge_url, mode);
+        defer env.deinit(allocator);
+        return env.toJson(allocator);
     }
 };
 
@@ -212,4 +306,22 @@ test "end-to-end Zig source VM, snapshot signing, and restore" {
     const rtree = try restored.treeJson(allocator);
     defer allocator.free(rtree);
     try std.testing.expect(std.mem.indexOf(u8, rtree, "Hello Zig") != null);
+
+    var env = try init_res.vm.handoff(allocator, "secret-key", "/assets/app.ybc", "/_yuai/bridge", "hydrate");
+    defer env.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 1), env.version);
+    try std.testing.expectEqualStrings("/assets/app.ybc", env.bundle_url);
+    try std.testing.expectEqualStrings("/_yuai/bridge", env.bridge_url);
+    try std.testing.expectEqualStrings("hydrate", env.mode);
+
+    const env_json = try init_res.vm.handoffJson(allocator, "secret-key", "/assets/app.ybc", "/_yuai/bridge", "hydrate");
+    defer allocator.free(env_json);
+    try std.testing.expect(std.mem.indexOf(u8, env_json, "\"version\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_json, "\"mode\":\"hydrate\"") != null);
+
+    var client_vm = try Vm.restoreFromHandoffJson(allocator, bundle, env_json);
+    defer client_vm.deinit();
+    const ctree = try client_vm.treeJson(allocator);
+    defer allocator.free(ctree);
+    try std.testing.expect(std.mem.indexOf(u8, ctree, "Hello Zig") != null);
 }
