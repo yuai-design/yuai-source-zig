@@ -247,6 +247,7 @@ pub const Vm = struct {
 test "end-to-end Zig source VM, snapshot signing, and restore" {
     const allocator = std.testing.allocator;
     const src =
+        \\use generic.*
         \\source Greeter {
         \\  query greeting(name: String) : String
         \\}
